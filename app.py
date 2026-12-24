@@ -799,14 +799,15 @@ class SimpleRAG:
         self.index = faiss.IndexFlatIP(emb.shape[1]); self.index.add(emb)
         return len(docs)
 
-    def retrieve(self, q: str, k=8) -> List[Dict]:
+    def retrieve(self, q: str, k=8, min_sim=0) -> List[Dict]:
         if not self.index: return []
         qe = self.model.encode([q], normalize_embeddings=True).astype("float32")
         d, idx = self.index.search(qe, len(self.docs))
         cosines = np.zeros(len(self.docs))
         cosines[idx[0]] = d[0]
         return [{"text": self.docs[i], "sim": int(max(0.0, cos) * 100), "file": self.meta[i]["file"]}
-                for i, cos, _ in rank_chunks(q, self.docs, cosines, k)]
+                for i, cos, found in rank_chunks(q, self.docs, cosines, k)
+                if int(max(0.0, cos) * 100) >= min_sim or found]
 
 
 def init_cmp():
@@ -842,12 +843,16 @@ def call_groq(client, messages, level) -> str:
 
 
 def show_metrics(h, side):
-    if not h["sources"]:
-        return
     fid, sim = h.get(f"fid_{side}"), h.get(f"sim_{side}")
-    c1, c2 = st.columns(2)
-    c1.metric("Fidélité", "n/a" if fid is None else f"{fid}/100")
-    c2.metric("Similarité", "n/a" if sim is None else f"{sim} %")
+    values = [("Fidélité", "n/a" if fid is None else f"{fid}/100", "Affirmations soutenues par les extraits"),
+              ("Similarité", "n/a" if sim is None else f"{sim} %", "Proximité de sens entre réponse et extraits")]
+    if side == "rag":
+        src = h["sources"]
+        pert = f"{round(sum(x['sim'] for x in src) / len(src))} %" if src else "n/a"
+        values += [("k", f"{len(src)}/{h['k']}", "Extraits utilisés / maximum demandé"),
+                   ("Pertinence", pert, f"Proximité moyenne question-extraits (seuil : {h['min_sim']} %)")]
+    for col, (label, value, help_text) in zip(st.columns(2) + st.columns(2), values):
+        col.metric(label, value, help=help_text)
 
 
 def main_cmp():
@@ -914,6 +919,10 @@ def main_cmp():
         st.markdown("---")
         p = st.session_state.cmp_profile
         st.metric("Questions posées", p["nb_q"])
+        k_cmp = st.slider("Sources RAG (k)", 1, 10, 8, key="k_cmp",
+                          help="Nombre maximal d'extraits donnés au tuteur avec RAG")
+        min_cmp = st.slider("Pertinence min (%)", 0, 70, 0, key="min_cmp",
+                            help="Écarte les extraits moins proches, sauf s'ils contiennent un mot de la question")
         do_verify = st.checkbox("Mesurer la fidélité (2 appels LLM de plus)", value=True)
         if st.button("🗑️ Effacer tout"): st.session_state.cmp_history = []; st.rerun()
 
@@ -969,7 +978,7 @@ def main_cmp():
             # ── Avec RAG
             retrieved = []
             if st.session_state.cmp_docs_ready:
-                retrieved = st.session_state.cmp_rag.retrieve(question, k=8)
+                retrieved = st.session_state.cmp_rag.retrieve(question, k=k_cmp, min_sim=min_cmp)
 
             if retrieved:
                 ctx = "\n\n---\n\n".join(f"[{r['file']} | {r['sim']}%]\n{r['text']}" for r in retrieved[:4])
@@ -1009,6 +1018,8 @@ def main_cmp():
             "level": lv,
             "sources": retrieved,
             "nb_sources": len(retrieved),
+            "k": k_cmp,
+            "min_sim": min_cmp,
             "sans_rag_limit": has_limit,
             "refused": refused,
             **metrics
@@ -1067,7 +1078,11 @@ def main_cmp():
                         )
 
             # Key difference insight
-            if h["sans_rag_limit"] or h["nb_sources"] > 0:
+            if h.get("refused"):
+                st.markdown("---")
+                st.info("💡 **Hors cours** : le tuteur avec RAG a refusé de répondre, "
+                        "alors que le tuteur sans RAG répond avec la mémoire du modèle.")
+            elif h["sans_rag_limit"] or h["nb_sources"] > 0:
                 st.markdown("---")
                 if h["sans_rag_limit"] and h["nb_sources"] > 0:
                     st.success("💡 **Démonstration RAG** — Le chatbot Sans RAG a signalé ses limites, tandis que le chatbot Avec RAG a pu s'appuyer sur vos documents pour une réponse précise et ancrée dans votre cours.")
