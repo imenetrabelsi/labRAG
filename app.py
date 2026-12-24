@@ -5,6 +5,7 @@ Lancement : streamlit run app.py
 import json
 import os
 import re
+import unicodedata
 from typing import Dict, List
 import numpy as np
 import streamlit as st
@@ -44,6 +45,38 @@ def groq_sidebar():
     key = own.strip() or get_secret("GROQ_API_KEY")
     st.markdown("🟢 Groq prêt" if key else "🟡 Aucune clé configurée")
     return Groq(api_key=key) if key else None
+
+
+STOPWORDS = set("""le la les l un une des du de d et ou a au aux en dans sur pour par avec que qu quoi qui
+est sont ce c cest comment pourquoi quel quelle quels quelles definir definis definition donner donne expliquer
+explique moi signifie veut dire what is define""".split())
+
+
+def _words(text):
+    """Mots en minuscules, sans accents ni ponctuation."""
+    text = unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode()
+    return re.findall(r"[a-z0-9]+", text)
+
+
+def rank_chunks(query, docs, cosines, k):
+    """Recherche hybride : sens (cosinus) + mots de la question + tournures de définition.
+    Retourne [(indice, cosinus, correspondance_par_mots)], les k meilleurs."""
+    terms = [w for w in _words(query) if w not in STOPWORDS and len(w) > 1]
+    definition = bool(re.search(r"d[ée]fini|qu['’ ]est[- ]ce|c['’ ]est quoi|signifie", query.lower()))
+    scored = []
+    for i, (doc, cos) in enumerate(zip(docs, cosines)):
+        words = _words(doc)
+        found = [t for t in terms if t in words or t + "s" in words]
+        score = float(cos) + (0.25 * len(found) / len(terms) if terms else 0)
+        if definition:
+            joined = " ".join(words)
+            # « LLM : ... », « Un LLM est ... », « La tokenisation consiste ... »
+            if any(re.search(rf"\b{t}s? (est|sont|consiste|designe)\b", joined) for t in found) or any(
+                    re.search(rf"\b{re.escape(t)}s?\s*:", doc.lower()) for t in found):
+                score += 0.3
+        scored.append((score, i, float(cos), bool(found)))
+    scored.sort(reverse=True)
+    return [(i, cos, found) for _, i, cos, found in scored[:k]]
 
 
 def _split_long(text, size):
@@ -138,10 +171,11 @@ REFUS = "🚫 **Non couvert par le cours.** Les documents indexés ne permettent
 
 HORS_COURS_RULE = """
 
-RÈGLE PRIORITAIRE, avant toute autre consigne :
-Vérifie d'abord que les extraits ci-dessus répondent à la question posée. S'ils n'y répondent pas
-(autre sujet, ou simple ressemblance de mots), réponds uniquement par le mot HORS_COURS,
-sans explication, sans exemple et sans question de vérification. N'utilise jamais tes connaissances générales."""
+RÈGLE SUR LE HORS-SUJET :
+Cherche dans TOUS les extraits des éléments qui répondent à la question, même partiels, dispersés,
+formulés autrement ou dans une autre langue (les diapos sont souvent télégraphiques).
+S'il y en a, réponds avec ces éléments, sans rien ajouter de tes connaissances générales.
+Réponds uniquement par le mot HORS_COURS seulement si aucun extrait ne traite du sujet demandé."""
 
 
 def is_off_course(answer):
@@ -209,7 +243,7 @@ def llm(client, messages, max_tokens, temperature, top_p=0.9):
 # ─── RAG Engine ───────────────────────────────────────────────
 @st.cache_resource(show_spinner="Chargement du modèle d'embeddings...")
 def load_embed_model():
-    return SentenceTransformer("all-MiniLM-L6-v2")
+    return SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
 
 
 class RAGEngine:
@@ -252,20 +286,20 @@ class RAGEngine:
         self.index.add(emb)
         return len(docs)
 
-    def retrieve(self, query: str, k: int = 4, min_sim: int = 20) -> List[Dict]:
+    def retrieve(self, query: str, k: int = 8, min_sim: int = 0) -> List[Dict]:
         if self.index is None:
             return []
         q = self.model.encode([query], normalize_embeddings=True).astype("float32")
-        sims, idxs = self.index.search(q, min(k + 2, len(self.docs)))
+        sims, idxs = self.index.search(q, len(self.docs))
+        cosines = np.zeros(len(self.docs))
+        cosines[idxs[0]] = sims[0]
         results = []
-        for s, i in zip(sims[0], idxs[0]):
-            if i < 0 or i >= len(self.docs):
-                continue
-            sim = int(max(0.0, float(s)) * 100)   # cosinus en %
-            if sim >= min_sim:
+        for i, cos, found in rank_chunks(query, self.docs, cosines, k):
+            sim = int(max(0.0, cos) * 100)
+            if sim >= min_sim or found:
                 results.append({"text": self.docs[i], "sim": sim,
                                 "file": self.meta[i]["file"], "chunk": self.meta[i]["chunk"]})
-        return sorted(results, key=lambda x: x["sim"], reverse=True)[:k]
+        return results
 
 
 # ─── Vérification de l'ancrage ────────────────────────────────
@@ -502,8 +536,8 @@ def main():
         st.markdown("---")
 
         st.subheader("🔬 Réglages du lab")
-        k_src = st.slider("Sources RAG (k)", 1, 8, 4)
-        min_sim = st.slider("Pertinence min (%)", 0, 70, 20)
+        k_src = st.slider("Sources RAG (k)", 1, 10, 8)
+        min_sim = st.slider("Pertinence min (%)", 0, 70, 0)
         force_llm = st.checkbox(
             "Toujours interroger le LLM", value=True,
             help="Même si aucun extrait n'est assez pertinent, on envoie les k meilleurs au modèle. "
@@ -703,7 +737,7 @@ Max {tokens} tokens."""
 
 @st.cache_resource(show_spinner="Chargement embeddings...")
 def load_embed():
-    return SentenceTransformer("all-MiniLM-L6-v2")
+    return SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
 
 
 class SimpleRAG:
@@ -735,16 +769,14 @@ class SimpleRAG:
         self.index = faiss.IndexFlatIP(emb.shape[1]); self.index.add(emb)
         return len(docs)
 
-    def retrieve(self, q: str, k=4) -> List[Dict]:
+    def retrieve(self, q: str, k=8) -> List[Dict]:
         if not self.index: return []
         qe = self.model.encode([q], normalize_embeddings=True).astype("float32")
-        d, idx = self.index.search(qe, min(k+2, len(self.docs)))
-        res = []
-        for di, i in zip(d[0], idx[0]):
-            if i < len(self.docs):
-                sim = int(max(0.0, float(di)) * 100)  # cosinus en %
-                if sim >= 20: res.append({"text":self.docs[i],"sim":sim,"file":self.meta[i]["file"]})
-        return sorted(res, key=lambda x:x["sim"], reverse=True)[:k]
+        d, idx = self.index.search(qe, len(self.docs))
+        cosines = np.zeros(len(self.docs))
+        cosines[idx[0]] = d[0]
+        return [{"text": self.docs[i], "sim": int(max(0.0, cos) * 100), "file": self.meta[i]["file"]}
+                for i, cos, _ in rank_chunks(q, self.docs, cosines, k)]
 
 
 def init_cmp():
@@ -907,7 +939,7 @@ def main_cmp():
             # ── Avec RAG
             retrieved = []
             if st.session_state.cmp_docs_ready:
-                retrieved = st.session_state.cmp_rag.retrieve(question, k=4)
+                retrieved = st.session_state.cmp_rag.retrieve(question, k=8)
 
             if retrieved:
                 ctx = "\n\n---\n\n".join(f"[{r['file']} | {r['sim']}%]\n{r['text']}" for r in retrieved[:4])
