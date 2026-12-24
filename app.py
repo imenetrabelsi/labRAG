@@ -37,14 +37,44 @@ def get_secret(name, default=None):
 GROQ_MODEL = get_secret("GROQ_MODEL", "openai/gpt-oss-120b")
 
 
+def check_key(key):
+    """Vérifie la clé auprès de Groq. Retourne un message d'erreur, ou None si elle est valide."""
+    try:
+        Groq(api_key=key).models.list()
+    except Exception as e:
+        if getattr(e, "status_code", None) == 401:
+            return "Clé refusée par Groq. Vérifiez que vous l'avez copiée en entier."
+        return f"Impossible de vérifier la clé : {type(e).__name__}. Réessayez."
+    return None
+
+
+def login_screen():
+    """Bloque l'application tant que l'étudiant n'a pas saisi une clé valide."""
+    st.title("🔎 Lab RAG")
+    st.markdown("Pour ouvrir votre session, saisissez **votre propre clé Groq**, "
+                "gratuite sur [console.groq.com/keys](https://console.groq.com/keys).")
+    with st.form("login"):
+        key = st.text_input("Clé API Groq", type="password", placeholder="gsk_...").strip()
+        submitted = st.form_submit_button("Ouvrir ma session", type="primary")
+    st.caption("La clé reste en mémoire le temps de votre session et n'est pas enregistrée par l'application.")
+    if submitted:
+        error = check_key(key) if key else "Saisissez une clé."
+        if error:
+            st.error(error)
+        else:
+            st.session_state.groq_key = key
+            st.rerun()
+    st.stop()
+
+
 def groq_sidebar():
-    """Clé personnelle (facultative) ou clé des secrets. Retourne un client ou None."""
-    st.subheader("🔑 Groq API")
-    own = st.text_input("Ma propre clé Groq (facultatif)", type="password",
-                        placeholder="gsk_...", key="own_groq_key")
-    key = own.strip() or get_secret("GROQ_API_KEY")
-    st.markdown("🟢 Groq prêt" if key else "🟡 Aucune clé configurée")
-    return Groq(api_key=key) if key else None
+    """Client Groq de l'étudiant connecté, avec bouton de fermeture de session."""
+    st.subheader("🔑 Ma session")
+    st.markdown("🟢 Connecté avec votre clé Groq")
+    if st.button("Fermer ma session", help="Efface la clé, les documents et l'historique"):
+        st.session_state.clear()
+        st.rerun()
+    return Groq(api_key=st.session_state.groq_key)
 
 
 STOPWORDS = set("""le la les l un une des du de d et ou a au aux en dans sur pour par avec que qu quoi qui
@@ -1075,9 +1105,8 @@ def main_cmp():
 # NAVIGATION
 # ====================================================================
 
-# Conserve la clé saisie quand on passe d'une page à l'autre
-if "own_groq_key" in st.session_state:
-    st.session_state["own_groq_key"] = st.session_state["own_groq_key"]
+if "groq_key" not in st.session_state:
+    login_screen()
 
 st.navigation([
     st.Page(main, title="Tuteur RAG vérifié", icon="🔎", url_path="tuteur", default=True),
